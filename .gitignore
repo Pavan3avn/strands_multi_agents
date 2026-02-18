@@ -1,0 +1,6 @@
+.env
+/strands_env
+settings.py
+/data
+/logs
+/__pycache__
