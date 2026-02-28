@@ -5,9 +5,18 @@ from strands_tools import retrieve, http_request
 from strands.models.openai import OpenAIModel
 from tools import fetch_customer_orders_with_details,fetch_account_level_budget_pay,fetch_budget_pay_balance
 import os
+import json
 from dotenv import load_dotenv
 import asyncio
 from strands.agent.conversation_manager import SlidingWindowConversationManager
+import asyncio
+from strands import Agent
+from strands.models import BedrockModel
+
+# ── Models ──────────────────────────────────────────────────────────────────
+fast_model = BedrockModel(model_id="amazon.nova-lite-v1:0")   # orchestrator
+conv_model  = BedrockModel(model_id="amazon.nova-pro-v1:0")   # sub-agents
+
 
 
 load_dotenv()
@@ -127,14 +136,23 @@ orders_prompt = """
         * when customers says, order few minutes / hrs / sometime back , wanted to confirm few details : Use today's date for both start_date and end_date.
         - Do not say anything else like "Let me fetch the details for you" or similar before the user confirms. Wait for their confirmation.
 """
-main_prompt = """ 
-You are an assistant that routes queries to specialized agents:
-1. For orders related questions and order information : use the order_assitant tool,
-2. For budget pay related queries : use the budget_pay tool
 
-Always select the most appropriate tool based on the user's query.
+main_prompt = """ 
+You are a routing engine for a customer support system.
+Your ONLY job is to classify user messages into a category.
+
+categories :
+1. orders : orders related questions and order information 
+2. budgetpay : budget pay related queries
+
+Always select the most appropriate tool based on the user's query
+You MUST respond ONLY with this JSON schema, no other text ever:
+if the user speak start speak about the inital salutations , then try to provide it to pick any agent to continue the conversartions.
+{"category": "<orders|budgetpay>", "confidence": <0.0-1.0>, "reason": "<one short phrase>"}
 
 """
+
+
 budget_prompt  = """ 
 ### Budget pay balance assistance - contains information about the due amount of budget pay orders at Order level.
 
@@ -175,26 +193,27 @@ if customer asks about :
 
 * Give the installments info clearly and casually, focusing on the particular installments type that customer cares about.
 * if customers faces issues in using the BudgetPay, check for the Overdue amount, if present then let them know that after completing this , they can be able to use the limit for new orders.
+* Be crisp in manner and not to talk or generate the longer sentences
 """
 
 
 @tool
-async def orders_assitant(query : str) -> str:
+def orders_assitant(query : str) -> str:
 
     try:
         orders_agent = Agent(
-            model=model,
+            model=conv_model,
             system_prompt=orders_prompt,
             conversation_manager= conversation_manager,
             tools=[fetch_customer_orders_with_details]
         )
-        response = await orders_agent.invoke_async(query)
+        response =  orders_agent(query)
         return str(response)
     except Exception as e:
         pass
 
 @tool
-async def budgetpay_assitant(query : str) -> str:
+def budgetpay_assitant(query : str) -> str:
 
     try:
         budgetpay_agent = Agent(
@@ -203,41 +222,104 @@ async def budgetpay_assitant(query : str) -> str:
              conversation_manager= conversation_manager,
             tools=[fetch_account_level_budget_pay]
         )
-        response =  await budgetpay_agent.invoke_async(query)
+        response =  budgetpay_agent(query)
         return str(response)
     except Exception as e:
         pass
 
+orchestrator_llm = Agent(
+        model=fast_model,
+        system_prompt=main_prompt,)
 
+AGENT_REGISTRY = {
+        "orders" : orders_assitant,
+        "budgetpay" : budgetpay_assitant
+}
+
+
+
+class Session:
+    def __init__(self):
+        self.active_agent_key: str | None = None
+        self.active_agent: Agent | None = None
+    
+    def assign(self, key: str):
+        self.active_agent_key = key
+        self.active_agent = AGENT_REGISTRY[key]
+        print(f"\n  [ORCHESTRATOR] → Routed to: {key.upper()} agent\n")
+    
+    def clear(self):
+        self.active_agent_key = None
+        self.active_agent = None
+
+
+def classify(utterance: str) -> str:
+    raw = str(orchestrator_llm(utterance))
+    try:
+        # extract JSON even if model adds stray text
+        start = raw.index("{")
+        end   = raw.rindex("}") + 1
+        data  = json.loads(raw[start:end])
+        print(f"  [ORCHESTRATOR] classified='{data['category']}' confidence={data['confidence']} reason='{data['reason']}'")
+        return data["category"]
+    except Exception:
+        return "general" 
+
+def is_scope_out(response: str) -> bool:
+    try:
+        data = json.loads(response.strip())
+        return data.get("scope") == "out"
+    except Exception:
+        return False
+
+def handle_turn(session: Session, utterance: str) -> str:
+    # No active agent → orchestrator routes first
+    if session.active_agent is None:
+        category = classify(utterance)
+        session.assign(category)
+    
+    # Direct call to sub-agent
+    response = str(session.active_agent(utterance))
+    
+    # Sub-agent is signaling out-of-scope
+    if is_scope_out(response):
+        print(f"  [SCOPE SHIFT] Sub-agent signaled out-of-scope")
+        session.clear()
+        # Re-route with same utterance
+        category = classify(utterance)
+        session.assign(category)
+        response = str(session.active_agent(utterance))
+    
+    return response
 
 async def process_streaming_response():
 
-
-    orchestrator = Agent(
-        system_prompt=main_prompt,
-        callback_handler=None,
-        tools=[orders_assitant,budgetpay_assitant]
-    )
-
+    session = Session()
+    print("Support Chat started. Type 'quit' to exit.\n")
 
     # customer_query = "give me my account level budeget pay details total my due amount or pending amount "
     while True:
-        customer_query = input("\n You : ")
-        
-        if customer_query.lower() in ["exit","quit"]:
+        user_input = input("You: ").strip()
+        if user_input.lower() in ("quit", "exit"):
             break
+        if not user_input:
+            continue
+        
+        response = handle_turn(session, user_input)
+        print(f"\nAgent ({session.active_agent_key}): {response}\n")
 
-        agent_stream = orchestrator.stream_async(customer_query)
 
-        print("Agent: ", end="", flush=True)
+        # agent_stream = orchestrator_llm.stream_async(customer_query)
 
-        async for event in agent_stream:
-            if "current_tool_use" in event and event["current_tool_use"].get("name"):
-                tool_name = event["current_tool_use"]["name"]
-                print(f"🔧 Using tool: {tool_name}")
+        # print("Agent: ", end="", flush=True)
 
-            if "data" in event:
-                print(event["data"], end="", flush=True)
+        # async for event in agent_stream:
+        #     if "current_tool_use" in event and event["current_tool_use"].get("name"):
+        #         tool_name = event["current_tool_use"]["name"]
+        #         print(f"🔧 Using tool: {tool_name}")
+
+        #     if "data" in event:
+        #         print(event["data"], end="", flush=True)
 
         print()
 
